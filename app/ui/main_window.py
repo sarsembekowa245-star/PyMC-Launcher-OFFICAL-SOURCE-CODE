@@ -1,0 +1,334 @@
+"""Main launcher window with tabs and status bar."""
+from __future__ import annotations
+
+import threading
+import time
+from tkinter import messagebox
+from typing import Any
+
+import customtkinter as ctk
+
+from ..auth import Account, AuthError, restore_account
+from ..config import CLIENT_ID_DEFAULT, clear_account, load_account, save_account
+from ..game import launch_game
+from ..installer import install_version
+from ..loader_api import ensure_authlib_injector, ensure_deobfuscation_data, ensure_skin_mod
+from ..mc_api import get_version_info_by_id, installed_versions, resolve_downloads
+from ..updater import check_for_update
+from .library_view import LibraryView
+from .login_dialog import LoginDialog
+from .maps_view import MapsView
+from .mods_view import ModsView
+from .offline_dialog import OfflineLoginDialog
+from .servers_view import ServersView
+from .settings_view import SettingsView
+from .skin_view import SkinView
+from .update_dialog import UpdateDialog
+from .versions_view import VersionsView
+
+
+class MainWindow(ctk.CTk):
+    def __init__(self, settings: dict[str, Any], saved_account: dict | None = None):
+        super().__init__()
+        self.settings = settings
+        self.account = Account.from_dict(saved_account) if saved_account else None
+        self.game_process = None
+        self._indeterminate = False
+        self._installed_state_snapshot: set[tuple[str, bool]] | None = None
+
+        self.title("PyMC Launcher")
+        self.geometry("1000x680")
+        self.minsize(880, 600)
+
+        header = ctk.CTkFrame(self, height=64, corner_radius=0)
+        header.pack(fill="x", side="top")
+        header.pack_propagate(False)
+        ctk.CTkLabel(header, text="PyMC Launcher", font=ctk.CTkFont(size=20, weight="bold")).pack(
+            side="left", padx=18
+        )
+        ctk.CTkLabel(
+            header,
+            text="Minecraft: Java Edition",
+            font=ctk.CTkFont(size=12),
+            text_color=("#8A7868", "#A8937F"),
+        ).pack(side="left", padx=(4, 0))
+        self.logout_button = ctk.CTkButton(
+            header,
+            text="Выйти",
+            width=90,
+            fg_color="transparent",
+            border_width=1,
+            command=self.logout,
+            state="normal" if self.account else "disabled",
+        )
+        self.logout_button.pack(side="right", padx=18)
+        ctk.CTkButton(
+            header,
+            text="Играть офлайн",
+            width=140,
+            fg_color="#F08A24",
+            hover_color="#B85A0C",
+            command=self.open_offline,
+        ).pack(side="right", padx=(0, 8))
+        self.account_button = ctk.CTkButton(
+            header,
+            text=self._account_text(),
+            width=220,
+            command=self.open_login,
+        )
+        self.account_button.pack(side="right", padx=(0, 8))
+
+        self.tabs = ctk.CTkTabview(self)
+        self.tabs.pack(fill="both", expand=True, padx=12, pady=(10, 6))
+        for name in ("Версии", "Библиотека", "Серверы", "Карты", "Моды", "Скин", "Настройки"):
+            self.tabs.add(name)
+
+        self.versions_view = VersionsView(self.tabs.tab("Версии"), self)
+        self.versions_view.pack(fill="both", expand=True)
+        self.library_view = LibraryView(self.tabs.tab("Библиотека"), self)
+        self.library_view.pack(fill="both", expand=True)
+        self.servers_view = ServersView(self.tabs.tab("Серверы"), self)
+        self.servers_view.pack(fill="both", expand=True)
+        self.maps_view = MapsView(self.tabs.tab("Карты"), self)
+        self.maps_view.pack(fill="both", expand=True)
+        self.mods_view = ModsView(self.tabs.tab("Моды"), self)
+        self.mods_view.pack(fill="both", expand=True)
+        self.skin_view = SkinView(self.tabs.tab("Скин"), self)
+        self.skin_view.pack(fill="both", expand=True)
+        self.settings_view = SettingsView(self.tabs.tab("Настройки"), self)
+        self.settings_view.pack(fill="both", expand=True)
+
+        status_frame = ctk.CTkFrame(self, height=44, corner_radius=0)
+        status_frame.pack(fill="x", side="bottom")
+        status_frame.pack_propagate(False)
+        self.status_label = ctk.CTkLabel(status_frame, text="Готово", anchor="w", font=ctk.CTkFont(size=11))
+        self.status_label.pack(side="left", fill="x", expand=True, padx=14)
+        self.progress = ctk.CTkProgressBar(status_frame, width=220)
+        self.progress.pack(side="right", padx=14)
+        self.progress.set(0)
+
+    # ------------------------------------------------------------------ status
+    def set_status(self, text: str, value: float | str | None = None) -> None:
+        def apply() -> None:
+            self.status_label.configure(text=str(text))
+            if value == "busy":
+                if not self._indeterminate:
+                    self.progress.configure(mode="indeterminate")
+                    self.progress.start()
+                    self._indeterminate = True
+                return
+            if self._indeterminate:
+                self.progress.stop()
+                self.progress.configure(mode="determinate")
+                self._indeterminate = False
+            self.progress.set(0 if value is None else max(0.0, min(1.0, float(value))))
+
+        self.after(0, apply)
+
+    # ----------------------------------------------------------------- account
+    def _account_text(self) -> str:
+        if not self.account:
+            return "Войти в аккаунт"
+        kind = getattr(self.account, "kind", "microsoft")
+        if kind == "offline":
+            return f"Офлайн: {self.account.username}"
+        if kind == "elyby":
+            return f"Ely.by: {self.account.username}"
+        return f"Аккаунт: {self.account.username}"
+
+    def _set_account(self, account: Account | None, save: bool = False) -> None:
+        self.account = account
+        if save and account:
+            save_account(account.to_dict())
+        self.account_button.configure(text=self._account_text())
+        self.logout_button.configure(state="normal" if account else "disabled")
+
+    def open_login(self) -> None:
+        LoginDialog(self, on_success=self._login_success)
+
+    def open_offline(self) -> None:
+        OfflineLoginDialog(self, on_success=self._login_success)
+
+    def _login_success(self, account: Account) -> None:
+        self._set_account(account, save=True)
+        suffix = " (офлайн)" if getattr(account, "kind", "microsoft") == "offline" else ""
+        self.set_status(f"Вы вошли как {account.username}{suffix}", 1)
+
+    def logout(self) -> None:
+        if not messagebox.askyesno("Выход", "Выйти из аккаунта Microsoft на этом устройстве?"):
+            return
+        clear_account()
+        self._set_account(None)
+        self.set_status("Вы вышли из аккаунта", 0)
+
+    def start(self) -> None:
+        self.versions_view.load()
+        self.library_view.refresh()
+        self._restore_account()
+        self._installed_state_snapshot = self._installed_state()
+        self.after(2500, self._watch_installed)
+        threading.Thread(target=self._auto_install_skin_mod, daemon=True).start()
+        threading.Thread(target=self._check_for_updates, daemon=True).start()
+
+    def _check_for_updates(self) -> None:
+        """Silently check the GitHub release and prompt only for a new build."""
+        time.sleep(1.5)
+        try:
+            info = check_for_update()
+        except Exception:
+            return
+        if info:
+            try:
+                self.after(0, lambda: self._show_update(info))
+            except Exception:
+                pass
+
+    def _show_update(self, info) -> None:
+        try:
+            UpdateDialog(self, info)
+        except Exception:
+            pass
+
+    def _auto_install_skin_mod(self) -> None:
+        """Every launcher install gets CustomSkinLoader for Ely.by skins."""
+        try:
+            ensure_skin_mod(self.mods_view.mods_dir)
+        except Exception:
+            pass  # the Mods tab shows the error row with a restore button
+        try:
+            self.after(0, self.mods_view.refresh)
+        except Exception:
+            pass
+
+    def _installed_state(self) -> set[tuple[str, bool]]:
+        """Installed version ids together with the presence of their JAR file."""
+        try:
+            return {
+                (v["id"], bool(v["jar"]))
+                for v in installed_versions(self.settings["minecraft_dir"])
+            }
+        except Exception:
+            return set()
+
+    def _watch_installed(self) -> None:
+        """Notice versions deleted directly from disk, outside the launcher."""
+        try:
+            current = self._installed_state()
+            previous = self._installed_state_snapshot
+            self.versions_view.refresh_installed()
+            if previous is not None and current != previous:
+                self.library_view.refresh()
+            self._installed_state_snapshot = current
+        except Exception:
+            pass
+        self.after(2500, self._watch_installed)
+
+    def _restore_account(self) -> None:
+        saved = load_account()
+        if not saved:
+            self.set_status("Войдите в аккаунт Microsoft, чтобы играть")
+            return
+        self.set_status("Проверяем сохранённый вход...", "busy")
+        client_id = str(self.settings.get("client_id") or CLIENT_ID_DEFAULT)
+
+        def worker() -> None:
+            try:
+                account = restore_account(saved, client_id)
+                self.after(0, lambda: self._set_account(account, save=True))
+                suffix = " (офлайн)" if getattr(account, "kind", "microsoft") == "offline" else ""
+                self.after(0, lambda: self.set_status(f"Вы вошли как {account.username}{suffix}", 1))
+            except Exception as exc:
+                self.after(0, lambda e=exc: self.set_status(f"Не удалось восстановить вход: {e}", 0))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # -------------------------------------------------------------------- game
+    def refresh_library(self) -> None:
+        self.library_view.refresh()
+        self.versions_view.refresh_installed()
+        self._installed_state_snapshot = self._installed_state()
+
+    def version_removed(self, version_id: str) -> None:
+        """Called after deletion so the version row becomes downloadable again."""
+        self.versions_view.refresh_installed()
+        self.library_view.refresh()
+        self._installed_state_snapshot = self._installed_state()
+
+    def play_server(self, address: str) -> None:
+        versions = installed_versions(self.settings["minecraft_dir"])
+        if not versions:
+            messagebox.showerror("Ошибка", "Сначала установите хотя бы одну версию Minecraft")
+            return
+        self.play_version(versions[0]["id"], server=address)
+
+    def play_version(self, version_id: str, server: str | None = None) -> None:
+        if not self.account:
+            if messagebox.askyesno(
+                "Нужен аккаунт",
+                "Для запуска игры войдите через Microsoft или играйте офлайн.\nОткрыть окно входа?",
+            ):
+                self.open_login()
+            return
+
+        def worker() -> None:
+            try:
+                client_id = str(self.settings.get("client_id") or CLIENT_ID_DEFAULT)
+                account = (
+                    self.account
+                    if self.account and self.account.valid
+                    else restore_account(self.account.to_dict(), client_id)
+                )
+                self.after(0, lambda a=account: self._set_account(a, save=True))
+
+                game_dir = str(self.settings["minecraft_dir"])
+                info = get_version_info_by_id(game_dir, version_id)
+                ensure_deobfuscation_data(game_dir, version_id)
+                if getattr(account, "kind", "microsoft") == "elyby":
+                    ensure_authlib_injector(
+                        progress=lambda label, current, total: self.after(
+                            0, lambda: self.set_status(label, current / total if total else None)
+                        )
+                    )
+
+                # Versions imported from third-party launchers often lack some
+                # libraries (e.g. launchwrapper). Download only the missing files.
+                resolved = resolve_downloads(info, game_dir)
+                missing = [entry for entry in resolved["entries"] if not entry["path"].exists()]
+                if missing:
+                    self.after(
+                        0,
+                        lambda: self.set_status(f"Доскачиваем файлы версии: {len(missing)}", "busy"),
+                    )
+                    install_version(
+                        version_id,
+                        game_dir,
+                        info,
+                        progress=lambda label, current, total: self.after(
+                            0, lambda: self.set_status(label, current / total if total else None)
+                        ),
+                        verify_existing=False,
+                    )
+
+                process, _command, log_path = launch_game(
+                    version_id, info, game_dir, account, self.settings, server=server
+                )
+                self.game_process = process
+                suffix = f" · сервер {server}" if server else ""
+                self.after(
+                    0,
+                    lambda: self.set_status(f"Игра запущена: {version_id}{suffix} · лог: {log_path.name}", 1),
+                )
+            except AuthError as exc:
+                self.after(0, lambda e=exc: self._play_error(str(e), need_login=True))
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._play_error(str(e), need_login=False))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _play_error(self, message: str, need_login: bool = False) -> None:
+        self.set_status(f"Ошибка запуска: {message}", 0)
+        if need_login:
+            if messagebox.askyesno("Ошибка входа", f"{message}\n\nВойти заново?"):
+                self.open_login()
+        else:
+            messagebox.showerror("Не удалось запустить игру", message)
