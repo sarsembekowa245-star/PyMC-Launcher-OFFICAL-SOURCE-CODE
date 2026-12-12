@@ -21,6 +21,10 @@ class DownloadCancelled(Exception):
     """Raised when the user cancels a download."""
 
 
+class FileBusyError(RuntimeError):
+    """The destination file is locked by another program (game, antivirus)."""
+
+
 def human_size(num: float) -> str:
     num = float(num or 0)
     for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
@@ -41,6 +45,28 @@ def sha1_file(path: Path) -> str | None:
     except OSError:
         return None
     return sha.hexdigest()
+
+
+def replace_with_retry(src: Path, dest: Path, delays: tuple[float, ...] = (0, 0.5, 1, 2, 4)) -> None:
+    """Replace *dest* with *src*, retrying while Windows reports the file as busy."""
+    src = Path(src)
+    dest = Path(dest)
+    for delay in delays:
+        if delay:
+            time.sleep(delay)
+        try:
+            os.replace(src, dest)
+            return
+        except PermissionError:
+            continue
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (5, 32) or exc.errno in (13, 32):
+                continue
+            raise
+    raise FileBusyError(
+        f"файл {dest.name} занят другой программой (Minecraft или антивирус). "
+        "Закройте игру и нажмите «Восстановить CustomSkinLoader» ещё раз."
+    )
 
 
 def download(
@@ -80,9 +106,12 @@ def download(
                                 progress(done, total)
             if sha1 and sha1_file(part) != sha1:
                 raise ValueError(f"несовпадение SHA-1: {dest.name}")
-            os.replace(part, dest)
+            replace_with_retry(part, dest)
             return dest
         except DownloadCancelled:
+            part.unlink(missing_ok=True)
+            raise
+        except FileBusyError:
             part.unlink(missing_ok=True)
             raise
         except Exception as exc:  # network hiccup / bad hash -> retry
